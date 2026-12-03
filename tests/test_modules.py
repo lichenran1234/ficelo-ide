@@ -499,22 +499,69 @@ check("then most recent", () => {
 });
 check("prune keeps every starred session however old", () => {
   const many = [];
-  for (let i = 0; i < 60; i += 1) many.push(S("u" + i, { at: i }));
+  for (let i = 0; i < 60; i += 1) many.push(S("u" + i, { at: i, paths: ["/a.md"] }));
   many.push(S("keep", { starred: true, at: -100 }));
   const kept = sessions.prune(many).map(s => s.id);
   return kept.includes("keep") ? null : "the starred one was pruned";
 });
 check("prune caps the unstarred ones", () => {
   const many = [];
-  for (let i = 0; i < 60; i += 1) many.push(S("u" + i, { at: i }));
+  for (let i = 0; i < 60; i += 1) many.push(S("u" + i, { at: i, paths: ["/a.md"] }));
   const kept = sessions.prune(many).filter(s => !s.starred);
   return kept.length <= sessions.MAX_SESSIONS ? null : "kept " + kept.length;
 });
 check("prune drops the oldest unstarred first", () => {
   const many = [];
-  for (let i = 0; i < sessions.MAX_SESSIONS + 10; i += 1) many.push(S("u" + i, { at: i }));
+  for (let i = 0; i < sessions.MAX_SESSIONS + 10; i += 1) many.push(S("u" + i, { at: i, paths: ["/a.md"] }));
   const kept = sessions.prune(many).map(s => s.id);
   return kept.includes("u" + (sessions.MAX_SESSIONS + 9)) && !kept.includes("u0") ? null : "wrong end pruned";
+});
+check("a session is empty only when it has no tabs, name, group or star", () => {
+  const got = [S("a"), S("a", { name: "  " }), S("a", { tabs: {} }),
+    S("a", { name: "Plan" }), S("a", { group: "Work" }), S("a", { starred: true }),
+    S("a", { paths: ["/a.md"] }), S("a", { tabs: { t: { id: "t", path: "/a.md" } }, order: ["t"] })].map(sessions.isEmpty);
+  return eq(got, [true, true, true, false, false, false, false, false]);
+});
+check("prune never keeps an empty session or counts it against the limit", () => {
+  const many = [S("blank", { at: 10 ** 12 })];
+  for (let i = 0; i < sessions.MAX_SESSIONS; i += 1) many.push(S("u" + i, { at: i, paths: ["/a.md"] }));
+  const kept = sessions.prune(many).map(s => s.id);
+  return kept.length === sessions.MAX_SESSIONS && !kept.includes("blank") ? null : "kept " + kept.length;
+});
+check("saving does not let recent empty sessions push out real ones", () => {
+  const keys = [];
+  const put = (id, over) => { keys.push("ficelo.workspace." + id); store.set("ficelo.workspace." + id, S(id, over)); };
+  try {
+    for (let i = 0; i < sessions.MAX_SESSIONS; i += 1) put("r" + i, { at: 1000 + i, paths: ["/a.md"] });
+    for (let i = 0; i < 5; i += 1) put("e" + i, { at: Date.now() });
+    sessions.save(S("r-new", { at: Date.now(), paths: ["/b.md"] }));
+    keys.push("ficelo.workspace.r-new");
+    const live = sessions.readAll().map(s => s.id);
+    const lostReal = Array.from({ length: sessions.MAX_SESSIONS }, (_, i) => "r" + i).filter(id => !live.includes(id));
+    if (eq(lostReal, ["r0"])) return "the wrong real sessions were pruned: " + lostReal;
+    return live.filter(id => id.startsWith("e")).length === 5 ? null : "recent empty sessions were removed";
+  } finally { keys.forEach(key => store.set(key, null)); }
+});
+check("an empty session nobody has touched for a day is swept without a trace", () => {
+  const keys = ["ficelo.workspace.stale", "ficelo.workspace.fresh", "ficelo.workspace.named", "ficelo.workspace.real"];
+  try {
+    store.set(keys[0], S("stale", { at: Date.now() - 25 * 3600 * 1000 }));
+    store.set(keys[1], S("fresh", { at: Date.now() - 3600 * 1000 }));
+    store.set(keys[2], S("named", { at: 1, name: "Kept" }));
+    sessions.save(S("real", { at: Date.now(), paths: ["/a.md"] }));
+    if (store.get(keys[0], null) !== null) return "the stale one is still stored" + (store.get(keys[0]).deletedAt ? " as deleted" : "");
+    return eq(["fresh", "named", "real"].every(id => store.get("ficelo.workspace." + id, null) && !store.get("ficelo.workspace." + id).deletedAt), true);
+  } finally { keys.forEach(key => store.set(key, null)); }
+});
+check("leaving an empty session discards it, but not one that holds something", () => {
+  const keys = ["ficelo.workspace.blank", "ficelo.workspace.tabs", "ficelo.workspace.starred"];
+  try {
+    store.set(keys[0], S("blank", { at: Date.now() }));
+    store.set(keys[1], S("tabs", { at: Date.now(), paths: ["/a.md"] }));
+    store.set(keys[2], S("starred", { at: Date.now(), starred: true }));
+    for (const id of ["blank", "tabs", "starred", "unknown", null]) sessions.discardIfEmpty(id);
+    return eq(keys.map(key => store.get(key, null) !== null), [false, true, true]);
+  } finally { keys.forEach(key => store.set(key, null)); }
 });
 check("a named session shows its name", () =>
   eq(sessions.describe(S("a", { name: "  Review work  " })), "Review work"));

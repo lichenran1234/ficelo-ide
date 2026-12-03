@@ -19,6 +19,9 @@ const issuedIds = new Set();
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 
 export const MAX_SESSIONS = 50;
+// Another browser tab may still be showing an empty session of its own, so
+// the sweep leaves recent ones alone.
+const ABANDONED_MS = 24 * 3600 * 1000;
 export function newId() {
   // Keep deleted and redirected workspaces reserved, along with unsaved IDs.
   const used = new Set(allRecords().map((record) => record.id));
@@ -73,8 +76,20 @@ export function save(record, { activity = true } = {}) {
     record = { ...record, at: Math.max(Date.now(), record.at || 0) };
   }
   store.set(PREFIX + record.id, record);
-  const excess = ordered(readAll()).filter((entry) => !entry.starred).slice(MAX_SESSIONS);
-  for (const entry of excess) store.set(PREFIX + entry.id, { ...entry, deletedAt: Date.now() });
+  const live = readAll();
+  const kept = new Set(prune(live).map((entry) => entry.id));
+  const now = Date.now();
+  for (const entry of live) {
+    if (kept.has(entry.id)) continue;
+    if (!isEmpty(entry)) store.set(PREFIX + entry.id, { ...entry, deletedAt: now });
+    else if (entry.id !== currentId() && now - (entry.at || 0) > ABANDONED_MS) discard(entry.id);
+  }
+}
+// Unlike remove(), leaves nothing in "Recently deleted": there was nothing to recover.
+function discard(id) { store.set(PREFIX + id, null); }
+export function discardIfEmpty(id) {
+  const record = id && id !== currentId() && readAll().find((entry) => entry.id === id);
+  if (record && isEmpty(record)) discard(id);
 }
 // A browser tab becoming visible changes only activity, never its saved tabs.
 export function markActive(id = currentId(), at = Date.now()) {
@@ -193,10 +208,17 @@ export function updateActivity(mount, records = allRecords(), now = Date.now()) 
   }
 }
 
+/* A session nobody has put anything into: no tabs, and not named, grouped, or
+   starred. It lasts only while it is open, and never counts towards the limit. */
+export function isEmpty(session) {
+  return !tabRecords(session).length && !session.starred && !session.group && !(session.name || "").trim();
+}
+
 export function prune(sessions) {
   const keep = [];
   let unstarred = 0;
   for (const session of ordered(sessions)) {
+    if (isEmpty(session)) continue;
     if (session.starred) {
       keep.push(session);
       continue;
@@ -244,6 +266,8 @@ function sessionIcon(name) {
 }
 
 export function buildList(mount, records, activeId, actions) {
+  // Another browser tab's empty session is not something to pick from.
+  records = records.filter((record) => record.id === activeId || !isEmpty(record));
   const query = mount.querySelector(".session-search")?.value || "";
   const search = el("input", { className: "session-search", placeholder: "Search sessions and paths", value: query });
   const list = el("div", { className: "session-rows" });
@@ -264,7 +288,7 @@ export function buildList(mount, records, activeId, actions) {
     actions.onRefresh();
   });
   toolbar.append(groupChoice, merge);
-  const hint = el("small", { className: "session-hint", textContent: "Star sessions to keep them. The 50 most recent unstarred sessions are retained." });
+  const hint = el("small", { className: "session-hint", textContent: "Star sessions to keep them. The 50 most recent unstarred sessions are retained. Empty sessions are dropped once you leave them." });
   let trashOpen = mount.querySelector(".session-trash")?.open || false;
   const draw = () => {
     const words = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
@@ -323,7 +347,7 @@ export function buildList(mount, records, activeId, actions) {
     if (!matching.length || (words.length && !matching.some(matches))) {
       list.append(el("div", { className: "notice", textContent: matching.length ? "No other matching sessions." : "No matching sessions." }));
     }
-    const deleted = allRecords().filter((record) => record.deletedAt && matches(record)).sort((a, b) => b.deletedAt - a.deletedAt);
+    const deleted = allRecords().filter((record) => record.deletedAt && !isEmpty(record) && matches(record)).sort((a, b) => b.deletedAt - a.deletedAt);
     const trash = el("details", { className: "session-trash", open: trashOpen || (!!words.length && !!deleted.length) }, [el("summary", { textContent: "Recently deleted (" + deleted.length + ")" })]);
     trash.addEventListener("toggle", () => { if (!words.length) trashOpen = trash.open; });
     for (const record of deleted) {

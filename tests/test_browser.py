@@ -2314,7 +2314,6 @@ class SessionTest(BrowserCase):
           row.querySelector('button').textContent])""")
         self.assertEqual(rows, [
             ["2 min ago", "Notes", "1 tab", "Restore session"],
-            ["2 h ago", "Empty session", "0 tabs", "Restore session"],
             ["2 day ago", "beta.txt, gamma.txt", "2 tabs", "Restore session"],
         ])
         self.browser.evaluate("window.actualNow = Date.now; Date.now = () => actualNow() + 60000")
@@ -2583,6 +2582,76 @@ class SessionTest(BrowserCase):
             ".map(t => t.dataset.path).join(',')"
         )
         self.assertNotIn("/beta.txt", open_now, "the other session's file came too")
+
+    def stored_sessions(self, ours):
+        self.flush_preferences()
+        return {key.split(".")[-1]: value for key, value in self.server.settings.read().items()
+                if key.startswith("ficelo.workspace.") and key.split(".")[-1] in ours and not value.get("deletedAt")}
+
+    def test_an_empty_session_disappears_once_it_is_left(self):
+        current = "new URL(location.href).searchParams.get('session')"
+        ours = set()
+
+        def start_new(expect_dialog):
+            before = self.browser.evaluate(current)
+            self.browser.click("#newSession")
+            if expect_dialog:
+                self.browser.click(".app-dialog button[type=submit]")
+            self.browser.wait_for(current + " !== " + json.dumps(before), what="a new session")
+            ours.add(self.browser.evaluate(current))
+            return self.browser.evaluate(current)
+
+        self.loaded("/")
+        first = self.browser.evaluate(current)
+        ours.add(first)
+        # An open, empty session is stored, so that reloading the page keeps it.
+        self.assertEqual(set(self.stored_sessions(ours)), {first})
+        # Nothing is open, so starting another session asks nothing and drops it.
+        second = start_new(False)
+        self.assertEqual(set(self.stored_sessions(ours)), {second})
+        # A session holding a file is kept; the empty one started after it is kept only while open.
+        self.browser.evaluate("window.location.hash = '#/alpha.txt'")
+        self.waitFor('.tab[data-path="/alpha.txt"]', what="a tab")
+        third = start_new(True)
+        stored = self.stored_sessions(ours)
+        self.assertEqual(set(stored), {second, third})
+        self.assertEqual([tab["path"] for tab in stored[second]["tabs"].values()], ["/alpha.txt"])
+        # A name is something someone chose to keep.
+        self.browser.evaluate(
+            "(() => { const n = document.getElementById('sessionName');"
+            " n.value = 'Plan'; n.dispatchEvent(new Event('change')); })()"
+        )
+        fourth = start_new(False)
+        self.assertEqual(set(self.stored_sessions(ours)), {second, third, fourth})
+        # Switching to another session leaves an empty one behind in the same way.
+        self.browser.click("#sessionsButton")
+        self.waitFor(".session", 3, what="the session list")
+        self.browser.evaluate(
+            "[...document.querySelectorAll('.session')].find(row => row.textContent.includes('alpha.txt'))"
+            ".querySelector('.session-open').click()"
+        )
+        self.browser.wait_for(current + " === " + json.dumps(second), what="the earlier session")
+        self.assertEqual(set(self.stored_sessions(ours)), {second, third})
+        # Nothing went to "Recently deleted": there was nothing to recover.
+        self.browser.click("#sessionsButton")
+        self.browser.wait_for("!document.querySelector('#sessionList').hidden")
+        self.assertEqual(self.browser.evaluate("document.querySelector('.session-trash summary').textContent"),
+                         "Recently deleted (0)")
+        self.assertNoPageErrors()
+
+    def test_empty_sessions_from_elsewhere_are_not_listed(self):
+        now = int(time.time() * 1000)
+        self.server.settings.put("ficelo.workspace.blank", {"id": "blank", "tabs": {}, "order": [], "root": "/", "at": now - 1000})
+        self.server.settings.put("ficelo.workspace.gone", {"id": "gone", "paths": [], "root": "/", "at": 1, "deletedAt": now - 1000})
+        self.server.settings.put("ficelo.workspace.real", {"id": "real", "name": "Real", "paths": ["/alpha.txt"], "root": "/", "at": now - 2000})
+        self.loaded("/")
+        self.browser.click("#sessionsButton")
+        self.waitFor(".session", 2, what="the session list")
+        self.assertEqual(self.browser.evaluate("[...document.querySelectorAll('.session .session-name')].map(n => n.textContent)"),
+                         ["Empty session", "Real"])
+        self.assertEqual(self.browser.evaluate("document.querySelector('.session-trash summary').textContent"),
+                         "Recently deleted (0)")
+        self.assertNoPageErrors()
 
     def test_starring_survives_and_sorts_to_the_top(self):
         self.loaded("/")

@@ -350,7 +350,9 @@ async function loadSession(id, { force = false, remember = true } = {}) {
   app.restoring = true;
   updateFolderButtons();
   try {
+    const left = sessions.currentId();
     clearTabs(); sessions.setCurrentId(id); tabs.setWorkspace(id);
+    sessions.discardIfEmpty(left);
     dom.sessionName.value = target.name || "";
     tree.root = await usableTreeRoot(target.root || readHome());
     tree.expanded = new Set(target.expanded || [tree.root]);
@@ -495,7 +497,9 @@ async function startNewSession() {
     ? "Save this set of tabs and start a new session? Unsaved edits will be discarded."
     : "Save this set of tabs and start a new session?", { accept: "Start new", danger: tabs.items.some((tab) => tab.dirty) })) return;
   rememberScroll(); saveSession(); await flushStore();
+  const left = sessions.currentId();
   clearTabs(); sessions.setCurrentId(sessions.newId()); tabs.setWorkspace(sessions.currentId());
+  sessions.discardIfEmpty(left);
   resetFolderHistory();
   dom.sessionName.value = "";
   await tree.draw();
