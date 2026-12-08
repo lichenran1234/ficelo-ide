@@ -3,7 +3,7 @@
 
 import { el, parentOf } from "./util.js";
 import { shortcutFor } from "./shortcuts.js";
-import { domSnapshot, domChangeRegions, changeDirections } from "./changes.js";
+import { domSnapshot, domChangeRegions, changeDirections, changeTargets, revealOffset } from "./changes.js";
 
 export function artifactFor(path) {
   if (/\.html?$/i.test(path)) return "html";
@@ -137,7 +137,7 @@ export function renderLines(text, patch) {
 }
 
 /* This function is serialised into the frame; it closes over nothing. */
-function previewBridge(saved, shortcutFor, changeRefs, domChangeRegions, changeDirections) {
+function previewBridge(saved, shortcutFor, changeRefs, domChangeRegions, changeDirections, changeTargets, revealOffset) {
   // Establish a private port before any document scripts run. Untrusted
   // content must not be able to forge app commands with window.postMessage.
   const channel = new MessageChannel();
@@ -159,7 +159,7 @@ function previewBridge(saved, shortcutFor, changeRefs, domChangeRegions, changeD
     sendShortcut({ command, keys });
   }, true);
   let restored = false;
-  let pendingEdge = null;
+  let pendingPlace = null;
   let changes = null, changeRevision = 0, changeAnchors = [];
   let hash = location.hash || saved.anchor || "";
   const report = () => {
@@ -167,12 +167,18 @@ function previewBridge(saved, shortcutFor, changeRefs, domChangeRegions, changeD
     const box = document.scrollingElement;
     parent.postMessage({ ficelo: "position", anchor: hash || location.hash,
       frac: box && box.scrollHeight > box.clientHeight ? box.scrollTop / (box.scrollHeight - box.clientHeight) : 0 }, "*");
-    if (changes) parent.postMessage({ ficelo: "change-directions", revision: changeRevision,
-      directions: changeDirections(domChangeRegions(changeAnchors, changes), innerHeight) }, "*");
+    if (!changes) return;
+    const regions = domChangeRegions(changeAnchors, changes);
+    parent.postMessage({ ficelo: "change-directions", revision: changeRevision,
+      directions: changeDirections(regions, innerHeight), targets: changeTargets(regions, innerHeight) }, "*");
   };
-  const scrollToEdge = (edge) => {
+  // A place is "top", "bottom", or a span of this document's change tokens.
+  const scrollToPlace = (place) => {
     const box = document.scrollingElement;
-    if (box) box.scrollTop = edge === "bottom" ? box.scrollHeight : 0;
+    if (box) {
+      if (typeof place === "string") box.scrollTop = place === "bottom" ? box.scrollHeight : 0;
+      else box.scrollTop += revealOffset(domChangeRegions(changeAnchors, [place]), innerHeight);
+    }
     hash = "";
     report();
   };
@@ -188,9 +194,11 @@ function previewBridge(saved, shortcutFor, changeRefs, domChangeRegions, changeD
       report();
       return;
     }
-    if (event.data?.ficelo !== "scroll-edge" || !["top", "bottom"].includes(event.data.edge)) return;
-    if (restored) scrollToEdge(event.data.edge);
-    else pendingEdge = event.data.edge;
+    if (event.data?.ficelo !== "scroll-to") return;
+    const place = event.data.place;
+    if (!["top", "bottom"].includes(place) && !(Number.isFinite(place?.start) && Number.isFinite(place?.end))) return;
+    if (restored) scrollToPlace(place);
+    else pendingPlace = place;
   });
   for (const name of ["pushState", "replaceState"]) {
     const original = history[name].bind(history);
@@ -216,7 +224,7 @@ function previewBridge(saved, shortcutFor, changeRefs, domChangeRegions, changeD
     if (box && Number.isFinite(saved.frac)) box.scrollTo({ top: saved.frac * (box.scrollHeight - box.clientHeight), behavior: "instant" });
     requestAnimationFrame(() => {
       restored = true;
-      if (pendingEdge) scrollToEdge(pendingEdge);
+      if (pendingPlace) scrollToPlace(pendingPlace);
       else report();
     });
   });
@@ -269,7 +277,8 @@ export function renderHtml(text, path, saved, onPosition, onNavigate, onShortcut
     return [elements.get(element), node === element ? null : Array.from(element.childNodes).indexOf(node), from, to, edge];
   });
   script.textContent = "(" + previewBridge.toString() + ")(" + JSON.stringify(saved || {}).replace(/</g, "\\u003c") +
-    "," + shortcutFor.toString() + "," + JSON.stringify(references) + "," + domChangeRegions.toString() + "," + changeDirections.toString() + ");";
+    "," + shortcutFor.toString() + "," + JSON.stringify(references) + "," + domChangeRegions.toString() + "," + changeDirections.toString() +
+    "," + changeTargets.toString() + "," + revealOffset.toString() + ");";
   let shortcutPort;
   let changeRevision = 0, pendingChanges = null;
   const listen = (event) => {
@@ -283,7 +292,10 @@ export function renderHtml(text, path, saved, onPosition, onNavigate, onShortcut
     } else if (event.data.ficelo === "change-directions" && event.data.revision === changeRevision) {
       const directions = event.data.directions;
       if (directions && typeof directions.top === "boolean" && typeof directions.bottom === "boolean") {
-        frame.changeDirections = directions;
+        // The document can forge messages: accept only the shapes expected.
+        const target = (found) => Number.isInteger(found?.change) ? { change: found.change, atEnd: found.atEnd === true } : null;
+        frame.changeDirections = { top: directions.top, bottom: directions.bottom,
+          targets: { top: target(event.data.targets?.top), bottom: target(event.data.targets?.bottom) } };
         onChanges();
       }
     } else if (event.data.ficelo === "position") {
@@ -292,7 +304,7 @@ export function renderHtml(text, path, saved, onPosition, onNavigate, onShortcut
     } else if (event.data.ficelo === "navigate" && typeof event.data.href === "string") onNavigate(event.data.href);
   };
   window.addEventListener("message", listen);
-  let ready = false, pendingEdge = null, active = true;
+  let ready = false, pendingPlace = null, active = true;
   frame.setActive = (value) => {
     if (active === value) return;
     active = value;
@@ -305,15 +317,14 @@ export function renderHtml(text, path, saved, onPosition, onNavigate, onShortcut
     changeRevision++;
     if (ready) frame.contentWindow.postMessage({ ficelo: "changes", changes, revision: changeRevision }, "*");
   };
-  frame.scrollToEdge = (edge) => {
-    if (!["top", "bottom"].includes(edge)) return;
-    pendingEdge = edge;
-    if (ready) frame.contentWindow.postMessage({ ficelo: "scroll-edge", edge }, "*");
+  frame.scrollToPlace = (place) => {
+    pendingPlace = place;
+    if (ready) frame.contentWindow.postMessage({ ficelo: "scroll-to", place }, "*");
   };
   frame.addEventListener("load", () => {
     ready = true;
     if (!active) frame.contentWindow.postMessage({ ficelo: "active", active }, "*");
-    if (pendingEdge) frame.scrollToEdge(pendingEdge);
+    if (pendingPlace) frame.scrollToPlace(pendingPlace);
     if (pendingChanges) frame.contentWindow.postMessage({ ficelo: "changes", changes: pendingChanges, revision: changeRevision }, "*");
   });
   frame.dispose = () => {

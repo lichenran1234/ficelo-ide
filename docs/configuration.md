@@ -28,6 +28,8 @@ Sessions are stored by this ficelo server. A session link does not transfer file
 
 Manual refresh keeps the displayed file unchanged when its contents change on disk. The refresh button turns green when a newer version is available. The arrows indicate changes above or below the visible area, and both turn green when changes occur on both sides. If all changes are visible, only the arrow for the half with more changed content turns green; ties choose Down. The arrows update as you scroll. Changes without a readable position, such as binary files, also use Down.
 
+Clicking an arrow while a newer version is available reloads the file. A green arrow then shows the nearest change in its direction, judged from where you were reading, or, when all changes were visible, the one in its half. Other arrows go to the top or bottom as usual, as does a green arrow when the change has no readable position.
+
 Very large rewrites may highlight a broader span to keep scrolling responsive. Clicking either arrow reloads the whole file and moves to that edge. Turn off **Settings → File controls → Manual refresh** to reload unedited files automatically. Unsaved edits are preserved; an explicit reload asks before discarding them.
 
 See [reading backgrounds](reading-backgrounds.md) for appearance settings and [background startup](startup.md) for user services.

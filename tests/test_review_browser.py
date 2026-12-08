@@ -282,6 +282,30 @@ class RepositoryReviewBrowserTest(BrowserCase):
         self.assertTrue((self.root / "z.py").read_text().startswith("# typed change\nvalue = 2\n"))
         self.assertNoPageErrors()
 
+    def test_green_arrows_jump_to_the_nearest_change_in_a_diff(self):
+        lines = [f"line_{n} = {n}\n" for n in range(1, 301)]
+        (self.root / "z.py").write_text("".join(lines))
+        self.loaded("/#diff/z.py")
+        self.waitFor("#diffHost .view-line", count=4)
+        editor = "monaco.editor.getDiffEditors()[0].getModifiedEditor()"
+        self.browser.wait_for(editor + ".getScrollHeight() > 4000")
+        for button, nearest in (("scrollFileBottom", 270), ("scrollFileTop", 30)):
+            with self.subTest(button=button):
+                self.browser.evaluate(f"{editor}.setScrollTop({editor}.getTopForLineNumber(150))")
+                for number in (30, 270):
+                    lines[number - 1] = f"{button}_{number} = True\n"
+                (self.root / "z.py").write_text("".join(lines))
+                self.waitFor("#scrollFileTop.is-stale")
+                self.waitFor("#scrollFileBottom.is-stale")
+                self.browser.click("#" + button)
+                self.browser.wait_for(f"""(() => {{ const node = {editor};
+                  const middle = (node.getTopForLineNumber({nearest}) + node.getBottomForLineNumber({nearest})) / 2 - node.getScrollTop();
+                  return node.getModel().getLineContent({nearest}) === '{button}_{nearest} = True' &&
+                    Math.abs(middle - node.getLayoutInfo().height / 2) <= 30 &&
+                    !document.querySelector('#fileActions .is-stale');
+                }})()""", what=f"line {nearest} to be in the middle of the diff")
+        self.assertNoPageErrors()
+
     def test_working_diff_waits_for_manual_refresh_and_keeps_dirty_buffer(self):
         self.loaded("/#diff/z.py")
         self.waitFor("#diffHost .view-line", count=4)

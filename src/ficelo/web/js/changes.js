@@ -98,6 +98,39 @@ export function changeDirections(regions, height, changed = true) {
   return top || bottom ? { top, bottom } : { top: upper > lower, bottom: upper <= lower };
 }
 
+/* Also serialised into HTML previews; keep this function self-contained.
+   Which change each arrow leads to from here: the nearest one reaching past
+   that edge of the view or, when all are visible, the nearest in that half. */
+export function changeTargets(regions, height) {
+  const spans = new Map();
+  for (const { change, start, end } of regions) {
+    if (![start, end].every(Number.isFinite) || end < start) continue;
+    const span = spans.get(change);
+    spans.set(change, { change, start: Math.min(start, span?.start ?? start), end: Math.max(end, span?.end ?? end) });
+  }
+  const all = Array.from(spans.values()).sort((a, b) => a.start - b.start);
+  let above = all.filter((span) => span.start < -0.5), below = all.filter((span) => span.end > height + 0.5);
+  if (!above.length && !below.length) {
+    above = all.filter((span) => span.start < height / 2);
+    below = all.filter((span) => span.end >= height / 2);
+  }
+  const up = above[above.length - 1], down = below[0];
+  return {
+    top: up ? { change: up.change, atEnd: false } : null,
+    // From inside a change that began above the view, "down" leads to its end.
+    bottom: down ? { change: down.change, atEnd: down.start < -0.5 } : null,
+  };
+}
+
+/* Also serialised into HTML previews. How far to scroll to show a change: in
+   the middle of the view, or from its start when it is taller than the view. */
+export function revealOffset(regions, height) {
+  if (!regions.length) return 0;
+  const start = Math.min(...regions.map((region) => region.start));
+  const end = Math.max(...regions.map((region) => region.end));
+  return end - start < height ? (start + end - height) / 2 : start;
+}
+
 /* DOM tokens retain real node positions, so tables, collapsed data and
    minified HTML are compared in reading order rather than by scroll ratio. */
 export function domSnapshot(root, attributes = false) {
@@ -155,7 +188,7 @@ export function domChangeRegions(anchors, changes, viewportTop = 0) {
     if (!count) {
       const index = Math.min(Math.floor(change.start), anchors.length - 1);
       const region = measure(anchors[index], true);
-      if (region) regions.push({ ...region, weight });
+      if (region) regions.push({ ...region, weight, change: changeIndex });
     } else {
       for (let index = Math.floor(change.start); index < Math.ceil(change.end);) {
         if (measurements >= 512) {
@@ -175,7 +208,7 @@ export function domChangeRegions(anchors, changes, viewportTop = 0) {
           }
           const remaining = weight * (change.end - index) / count + changes.slice(changeIndex + 1)
             .reduce((sum, next) => sum + (next.weight ?? Math.max(next.end - next.start, next.newEnd - next.newStart, 1)), 0);
-          if (region) regions.push({ ...region, weight: remaining });
+          if (region) regions.push({ ...region, weight: remaining, change: changeIndex });
           return regions;
         }
         const anchor = anchors[index];
@@ -188,7 +221,7 @@ export function domChangeRegions(anchors, changes, viewportTop = 0) {
         }
         const region = measure(grouped, false);
         measurements++;
-        if (region) regions.push({ ...region, weight: weight * (next - index) / count });
+        if (region) regions.push({ ...region, weight: weight * (next - index) / count, change: changeIndex });
         index = next;
       }
     }

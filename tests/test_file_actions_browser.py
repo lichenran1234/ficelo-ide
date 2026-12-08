@@ -9,7 +9,7 @@ from test_modules import ModuleTest
 
 class ChangeIndicatorModuleTest(ModuleTest):
     checks = r'''
-import { changedRanges, mapChanges, changeDirections, domSnapshot, domChangeRegions } from "/js/changes.js";
+import { changedRanges, mapChanges, changeDirections, changeTargets, revealOffset, domSnapshot, domChangeRegions } from "/js/changes.js";
 check("independent changes retain unchanged content between them", () =>
   eq(changedRanges(["a","b","c","d","e"], ["A","b","c","d","E"]), [
     {start:0,end:1,newStart:0,newEnd:1}, {start:4,end:5,newStart:4,newEnd:5}]));
@@ -50,6 +50,21 @@ check("off-screen changes choose their directions; visible changes choose one ha
   ], [{top:true,bottom:false},{top:false,bottom:true},{top:true,bottom:true},
       {top:true,bottom:false},{top:false,bottom:true},{top:false,bottom:true},{top:false,bottom:false}]);
 });
+check("each arrow leads to the nearest change past its edge of the view", () => {
+  const region = (change,start,end) => ({change,start,end});
+  const to = (change,atEnd=false) => ({change,atEnd});
+  return eq([
+    changeTargets([region(0,-300,-290),region(1,-40,-30),region(2,130,140),region(3,500,510)],100),
+    changeTargets([region(0,10,20),region(1,30,40),region(2,60,70),region(3,80,90)],100),
+    changeTargets([region(0,-50,400)],100),
+    changeTargets([region(0,80,300),region(1,500,510)],100),
+    changeTargets([],100),
+  ], [{top:to(1),bottom:to(2)}, {top:to(1),bottom:to(2)}, {top:to(0),bottom:to(0,true)},
+      {top:null,bottom:to(0)}, {top:null,bottom:null}]);
+});
+check("a change is centred when it fits and shown from its start when it does not", () =>
+  eq([revealOffset([{start:300,end:320}],100), revealOffset([{start:-80,end:-70},{start:-70,end:-60}],100),
+      revealOffset([{start:200,end:600}],100), revealOffset([],100)], [260,-120,200,0]));
 check("HTML snapshots preserve text and attributes without executing scripts", () => {
   const a = new DOMParser().parseFromString('<p style="height:20px">old value</p><script>window.ran=true</script>',"text/html");
   const b = new DOMParser().parseFromString('<p style="height:20px">new value</p><script>window.ran=true</script>',"text/html");
@@ -195,6 +210,149 @@ class FileActionsBrowserTest(BrowserCase):
         self.browser.evaluate(f"{self.editor}.setScrollTop({self.editor}.getTopForLineNumber({line}))")
         self.browser.wait_for(f"Math.abs({self.editor}.getScrollTop() - {self.editor}.getTopForLineNumber({line})) <= 1")
 
+    def wait_line_centered(self, line):
+        self.browser.wait_for(f"""(() => {{ const node = {self.editor};
+          const middle = (node.getTopForLineNumber({line}) + node.getBottomForLineNumber({line})) / 2 - node.getScrollTop();
+          return Math.abs(middle - node.getLayoutInfo().height / 2) <= 30;
+        }})()""", what=f"line {line} to be in the middle of the view")
+
+    def wait_text_near_middle(self, scroller, text):
+        self.browser.wait_for(f"""(() => {{
+          const host = document.querySelector({json.dumps(scroller)}), text = {json.dumps(text)};
+          const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+          while (walker.nextNode()) {{
+            const at = walker.currentNode.data.indexOf(text);
+            if (at < 0) continue;
+            const range = document.createRange();
+            range.setStart(walker.currentNode, at); range.setEnd(walker.currentNode, at + text.length);
+            const box = range.getBoundingClientRect(), view = host.getBoundingClientRect();
+            return Math.abs((box.top + box.bottom) / 2 - (view.top + view.bottom) / 2) <= view.height / 4;
+          }}
+          return false;
+        }})()""", what=f"{text} to be shown near the middle")
+
+    @staticmethod
+    def edit_lines(text, mark, *numbers):
+        lines = text.splitlines(keepends=True)
+        for number in numbers:
+            lines[number - 1] = f"{mark}_{number} = True\n"
+        return "".join(lines)
+
+    def test_green_arrows_jump_to_the_nearest_change_in_their_direction(self):
+        self.load_file("long.py")
+        self.wait_code(self.code)
+        self.watch_content_reads()
+        current = self.code
+        for button, side, nearest in (("scrollFileTop", "above", 60), ("scrollFileBottom", "below", 220)):
+            with self.subTest(side=side):
+                self.scroll_code(130)
+                current = self.edit_lines(current, side, 5, 60, 220, 290)
+                self.change_file("long.py", current)
+                self.wait_directions(True, True)
+                self.browser.wait_for(f"document.getElementById('{button}').title === 'Reload and go to the change {side}'")
+                self.browser.click("#" + button)
+                self.wait_code(current)
+                self.wait_line_centered(nearest)
+                self.assert_not_stale()
+        # Lines added higher up move the target: the jump uses its place in the new file.
+        self.scroll_code(130)
+        current = "".join(f"# Added {n}\n" for n in range(20)) + self.edit_lines(current, "moved", 220)
+        self.change_file("long.py", current)
+        self.wait_directions(True, True)
+        self.browser.click("#scrollFileBottom")
+        self.wait_code(current)
+        self.wait_line_centered(240)
+        # An arrow that is not green still goes to its end of the file.
+        self.scroll_code(130)
+        current = self.edit_lines(current, "low", 290)
+        self.change_file("long.py", current)
+        self.wait_directions(False, True)
+        self.assertEqual(self.browser.evaluate("document.getElementById('scrollFileTop').title"), "Reload and go to top")
+        self.browser.click("#scrollFileTop")
+        self.wait_code(current)
+        self.wait_edge(False)
+        # With every change in view, the green arrow centres the one in its half.
+        self.scroll_code(130)
+        line = self.browser.evaluate(f"{self.editor}.getVisibleRanges()[0].startLineNumber") + 3
+        current = self.edit_lines(current, "visible", line)
+        self.change_file("long.py", current)
+        self.wait_directions(True, False)
+        self.browser.click("#scrollFileTop")
+        self.wait_code(current)
+        self.wait_line_centered(line)
+        self.assertNoPageErrors()
+
+    def test_green_arrows_find_changes_in_rendered_markdown(self):
+        original = "\n\n".join(f"## Heading {n}\n\nParagraph {n}." for n in range(100))
+        (self.root / "regions.md").write_text(original)
+        self.load_file("regions.md")
+        self.waitFor("#preview h2", count=100)
+        self.watch_content_reads()
+        for button, paragraph in (("scrollFileTop", 10), ("scrollFileBottom", 85)):
+            with self.subTest(button=button):
+                self.browser.evaluate("""(() => {
+                  const host = document.querySelector('#preview'), heading = host.querySelectorAll('h2')[45];
+                  host.scrollTop += heading.getBoundingClientRect().top - host.getBoundingClientRect().top;
+                })()""")
+                self.change_file("regions.md", original.replace("Paragraph 10.", f"Early {button}.")
+                                 .replace("Paragraph 85.", f"Late {button}."))
+                self.wait_directions(True, True)
+                self.browser.click("#" + button)
+                self.wait_text_near_middle("#preview", f"{'Early' if paragraph == 10 else 'Late'} {button}.")
+                self.assert_not_stale()
+        self.assertNoPageErrors()
+
+    def test_green_arrows_find_changes_in_data_and_log_views(self):
+        rows = [f"value_{n:03d}" for n in range(200)]
+        for name, render in (("jump.json", json.dumps), ("jump.csv", lambda values: "name\n" + "\n".join(values)),
+                             ("jump.log", "\n".join)):
+            for button, changed in (("scrollFileTop", "CHANGED_030"), ("scrollFileBottom", "CHANGED_170")):
+                with self.subTest(file=name, button=button):
+                    (self.root / name).write_text(render(rows))
+                    self.load_file(name)
+                    self.waitFor("#viewerHost .view-scroll")
+                    self.browser.evaluate("""(() => {
+                      const node = document.querySelector('#viewerHost .view-scroll');
+                      node.scrollTop = (node.scrollHeight - node.clientHeight) / 2;
+                    })()""")
+                    self.watch_content_reads()
+                    self.change_file(name, render([row.replace("value_030", "CHANGED_030")
+                                                   .replace("value_170", "CHANGED_170") for row in rows]))
+                    self.wait_directions(True, True)
+                    self.browser.click("#" + button)
+                    self.wait_text_near_middle("#viewerHost .view-scroll", changed)
+                    self.assert_not_stale()
+        self.assertNoPageErrors()
+
+    def test_green_arrows_find_changes_inside_html_previews(self):
+        original = ('<style>body{margin:0}p{height:40px;margin:0}</style>'
+                    + "".join(f'<p id="row-{n}">Value_{n}</p>' for n in range(150))
+                    + '<script>addEventListener("message", event => { if (Number.isInteger(event.data?.seek)) '
+                      'document.getElementById("row-" + event.data.seek).scrollIntoView(); });</script>')
+        (self.root / "jump.html").write_text(original)
+        self.load_file("jump.html")
+        self.waitFor("iframe.html-preview")
+        frac = "(async () => (await import('/js/settings.js')).readScroll('/jump.html')?.frac)()"
+        self.browser.click("#scrollFileBottom")
+        self.browser.wait_for(f"(async () => await {frac} > 0.99)()")
+        self.watch_content_reads()
+        current = original
+        for button, row in (("scrollFileTop", 20), ("scrollFileBottom", 130)):
+            with self.subTest(button=button):
+                self.browser.evaluate("document.querySelector('iframe').contentWindow.postMessage({seek:75}, '*')")
+                self.browser.wait_for(f"(async () => {{ const at = await {frac}; return at > 0.4 && at < 0.65; }})()")
+                current = current.replace(">Value_20<", ">Value_20!<").replace(">Value_130<", ">Value_130!<") \
+                    if current == original else current.replace("!<", "?<")
+                self.change_file("jump.html", current)
+                self.wait_directions(True, True)
+                height = self.browser.evaluate("document.querySelector('iframe').clientHeight")
+                expected = (row * 40 + 20 - height / 2) / (6000 - height)
+                self.browser.click("#" + button)
+                self.browser.wait_for(f"(async () => Math.abs(await {frac} - {expected}) < 0.02)()",
+                                      what=f"row {row} of the preview to be centred")
+                self.assert_not_stale()
+        self.assertNoPageErrors()
+
     def test_code_changes_choose_direction_and_visible_half(self):
         self.load_file("long.py")
         self.wait_code(self.code)
@@ -239,7 +397,7 @@ class FileActionsBrowserTest(BrowserCase):
         self.wait_directions(False, True)
         self.browser.click("#scrollFileBottom")
         self.wait_code(changed)
-        self.wait_edge(True)
+        self.wait_line_centered(51)
         self.assert_not_stale()
         self.assertNoPageErrors()
 

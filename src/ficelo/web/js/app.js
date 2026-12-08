@@ -34,7 +34,7 @@ import { Tree } from "./tree.js";
 import { FolderHistory, Suggestions, ChangeWatcher, rememberPath, retargetPath, retargetMap, retargetTab, retargetWorkspace, moveDestination, legacyRoute, routeFromUrl, urlForRoute } from "./navigation.js";
 import { Tabs } from "./tabs.js";
 import { pixelAnchors, interpolatePixels, topWithin, makeGuard, anchorsFrom, topForLine } from "./sync.js";
-import { changedRanges, mapChanges, changeDirections, domSnapshot, domChangeRegions } from "./changes.js";
+import { changedRanges, mapChanges, changeDirections, changeTargets, revealOffset, domSnapshot, domChangeRegions } from "./changes.js";
 import { showMenu, showInfo, closeMenu, wireDismissal } from "./menu.js";
 import * as sessions from "./sessions.js";
 import { viewerFor, renderViewer, disposeViewer, downloadLink } from "./viewers.js";
@@ -1115,12 +1115,35 @@ function analyseChanges(tab, body, type, node, model, original = false) {
 
 function editorChangeRegions(editor, ranges) {
   const count = editor.getModel().getLineCount(), scroll = editor.getScrollTop();
-  return ranges.map(({ start, end, weight }) => {
+  return ranges.map(({ start, end, weight }, change) => {
     const top = start >= count ? editor.getBottomForLineNumber(count)
       : editor.getTopForLineNumber(Math.floor(start) + 1);
     return { start: top - scroll, end: end === start ? top - scroll
-      : editor.getBottomForLineNumber(Math.min(count, Math.max(1, Math.ceil(end)))) - scroll, weight };
+      : editor.getBottomForLineNumber(Math.min(count, Math.max(1, Math.ceil(end)))) - scroll, weight, change };
   });
+}
+
+/* Source line spans, placed relative to the visible part of the preview. */
+function previewChangeRegions(ranges, lines) {
+  const anchors = anchorsFrom(dom.preview, lines + 1);
+  return ranges.map(({ start, end, weight }, change) => ({
+    start: topForLine(anchors, start + 1) - dom.preview.scrollTop,
+    end: topForLine(anchors, end + 1) - dom.preview.scrollTop, weight, change,
+  }));
+}
+
+/* Adds where each arrow leads, as a position in the version on disk: the one
+   a click is about to load. */
+function withJumps(directions, targets, ranges) {
+  const jump = (target) => {
+    const range = target && ranges[target.change];
+    return range ? { start: target.atEnd ? range.newEnd : range.newStart, end: range.newEnd, original: !!range.original } : null;
+  };
+  return { ...directions, jumps: { top: jump(targets?.top), bottom: jump(targets?.bottom) } };
+}
+
+function locateChanges(regions, ranges, height, changed) {
+  return withJumps(changeDirections(regions, height, changed), changeTargets(regions, height), ranges);
 }
 
 function reloadDirections(tab) {
@@ -1130,7 +1153,7 @@ function reloadDirections(tab) {
   const body = content.body;
   if (body.binary || body.truncated || tab.binary || tab.truncated) return { top: false, bottom: true };
   if (!dom.diffHost.hidden && app.diffEditor?.getModel()) {
-    const regions = [];
+    const regions = [], ranges = [];
     let changed = false, height = 0;
     for (const original of [true, false]) {
       const editor = original ? app.diffEditor.getOriginalEditor() : app.diffEditor.getModifiedEditor();
@@ -1138,25 +1161,23 @@ function reloadDirections(tab) {
       if (!data) continue;
       changed ||= data.changed;
       height = editor.getLayoutInfo().height;
-      regions.push(...editorChangeRegions(editor, data.ranges));
+      regions.push(...editorChangeRegions(editor, data.ranges)
+        .map((region) => ({ ...region, change: ranges.length + region.change })));
+      ranges.push(...data.ranges.map((range) => ({ ...range, original })));
     }
-    return changeDirections(regions, height, changed);
+    return locateChanges(regions, ranges, height, changed);
   }
   const model = app.models.get(tab.path);
   if (!dom.editorHost.hidden) {
     const data = analyseChanges(tab, body, "lines", app.editor, model);
-    return data ? changeDirections(editorChangeRegions(app.editor, data.ranges),
+    return data ? locateChanges(editorChangeRegions(app.editor, data.ranges), data.ranges,
       app.editor.getLayoutInfo().height, data.changed) : { top: false, bottom: true };
   }
   if (!dom.previewHost.hidden) {
     const data = analyseChanges(tab, body, "lines", dom.preview, model);
     if (!data) return { top: false, bottom: true };
-    const anchors = anchorsFrom(dom.preview, data.snapshot.tokens.length + 1);
-    const regions = data.ranges.map(({ start, end, weight }) => ({
-      start: topForLine(anchors, start + 1) - dom.preview.scrollTop,
-      end: topForLine(anchors, end + 1) - dom.preview.scrollTop, weight,
-    }));
-    return changeDirections(regions, dom.preview.clientHeight, data.changed);
+    return locateChanges(previewChangeRegions(data.ranges, data.snapshot.tokens.length), data.ranges,
+      dom.preview.clientHeight, data.changed);
   }
   const type = artifactFor(tab.path) || viewerFor(tab.path), node = dom.viewerHost.firstElementChild;
   if (!node || !["html", "json", "jsonl", "log", "patch", "csv", "notebook"].includes(type)) return { top: false, bottom: true };
@@ -1165,10 +1186,11 @@ function reloadDirections(tab) {
   if (type === "html") {
     if (!data.ranges.length) return { top: false, bottom: data.changed };
     node.setChanges(data.ranges);
-    return node.changeDirections || {};
+    const found = node.changeDirections;
+    return found ? withJumps(found, found.targets, data.ranges) : {};
   }
-  return changeDirections(domChangeRegions(data.snapshot.anchors, data.ranges, node.getBoundingClientRect().top),
-    node.clientHeight, data.changed);
+  return locateChanges(domChangeRegions(data.snapshot.anchors, data.ranges, node.getBoundingClientRect().top),
+    data.ranges, node.clientHeight, data.changed);
 }
 
 function updateReloadControl() {
@@ -1180,7 +1202,9 @@ function updateReloadControl() {
     const button = document.getElementById(id);
     button.hidden = !tab || tab.kind === "terminal" || app.appearance?.[setting] === false;
     button.classList.toggle("is-stale", stale && (!edge || !!directions[edge]));
-    const label = edge ? (stale ? "Reload and go to " : "Go to ") + edge : "Reload file";
+    const toChange = edge && directions[edge] && directions.jumps?.[edge];
+    const label = !edge ? "Reload file" : toChange ? "Reload and go to the change " + (edge === "top" ? "above" : "below")
+      : (stale ? "Reload and go to " : "Go to ") + edge;
     button.setAttribute("aria-label", label);
     button.title = edge ? label : stale
       ? "This file changed on disk. Reload to see the latest content  Alt+R"
@@ -1197,7 +1221,12 @@ async function scrollFileTo(edge) {
   const tab = tabs.current;
   if (!tab || tab.kind === "terminal") return;
   const request = ++scrollRequest, activation = app.openRequest;
-  if (tab.diskChanged && app.appearance.manualRefresh !== false && !await reloadTab(tab)) return;
+  const stale = tab.diskChanged && app.appearance.manualRefresh !== false;
+  // A green arrow leads to a change. Find it first: reloading replaces the
+  // content, and the reader's place in it, that "above" and "below" refer to.
+  const directions = stale ? reloadDirections(tab) : {};
+  const change = directions[edge] ? directions.jumps?.[edge] : null;
+  if (stale && !await reloadTab(tab)) return;
   if (tabs.current !== tab || activation !== app.openRequest) return;
   const view = tab.view;
   const position = app.previewPosition;
@@ -1214,25 +1243,51 @@ async function scrollFileTo(edge) {
   const bottom = edge === "bottom";
   const scrollEditor = (editor) => editor?.setScrollTop(bottom ? editor.getScrollHeight() : 0, app.monaco.editor.ScrollType.Immediate);
   mdSync.force(() => {
-    if (!dom.editorHost.hidden) scrollEditor(app.editor);
-    if (!dom.diffHost.hidden) {
+    if (change) revealChange(tab, change);
+    if (!dom.editorHost.hidden && !change) scrollEditor(app.editor);
+    if (!dom.diffHost.hidden && !change) {
       scrollEditor(app.diffEditor?.getOriginalEditor());
       scrollEditor(app.diffEditor?.getModifiedEditor());
     }
     if (preview) {
-      dom.preview.scrollTop = bottom ? dom.preview.scrollHeight : 0;
+      if (!change) dom.preview.scrollTop = bottom ? dom.preview.scrollHeight : 0;
       tab.positionReady = true;
       position.top = dom.preview.scrollTop;
       updateActiveHeading();
     }
-    if (!dom.viewerHost.hidden) {
+    if (!dom.viewerHost.hidden && !change) {
       const scroller = dom.viewerHost.querySelector(".view-scroll");
       if (tab.wholeCommit) tab.commitView?.scrollToEdge(edge);
       else if (scroller) scroller.scrollTop = bottom ? scroller.scrollHeight : 0;
-      dom.viewerHost.querySelector("iframe.html-preview")?.scrollToEdge?.(edge);
+      dom.viewerHost.querySelector("iframe.html-preview")?.scrollToPlace?.(edge);
     }
   });
   rememberScroll();
+}
+
+/* Show a span of the freshly loaded file: lines in editors and Markdown,
+   rendered tokens in the other viewers. */
+function revealChange(tab, { start, end, original }) {
+  const span = [{ start, end }];
+  const reveal = (editor) => {
+    if (!editor?.getModel()) return;
+    const offset = revealOffset(editorChangeRegions(editor, span), editor.getLayoutInfo().height);
+    editor.setScrollTop(editor.getScrollTop() + offset, app.monaco.editor.ScrollType.Immediate);
+  };
+  if (!dom.editorHost.hidden) reveal(app.editor);
+  if (!dom.diffHost.hidden) reveal(original ? app.diffEditor?.getOriginalEditor() : app.diffEditor?.getModifiedEditor());
+  if (!dom.previewHost.hidden) {
+    const text = app.models.get(tab.path)?.getValue() ?? tab.text;
+    dom.preview.scrollTop += revealOffset(previewChangeRegions(span, text.split("\n").length), dom.preview.clientHeight);
+  }
+  if (dom.viewerHost.hidden) return;
+  const node = dom.viewerHost.firstElementChild;
+  const frame = dom.viewerHost.querySelector("iframe.html-preview");
+  if (frame) frame.scrollToPlace({ start, end });
+  else if (node) {
+    const anchors = domSnapshot(node)?.anchors || [];
+    node.scrollTop += revealOffset(domChangeRegions(anchors, span, node.getBoundingClientRect().top), node.clientHeight);
+  }
 }
 
 /* Keep each viewer mounted: removing an iframe/embed, or collapsing its
