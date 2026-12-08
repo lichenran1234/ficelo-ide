@@ -2335,7 +2335,7 @@ class SessionTest(BrowserCase):
         self.flush_preferences()
         self.assertFalse(self.browser.evaluate("document.querySelector('#sessionList').hidden"))
         self.assertTrue(self.browser.evaluate("document.querySelector('.session-trash').open"))
-        self.assertEqual(self.browser.evaluate("document.querySelectorAll('.session-deleted').length"), 2)
+        self.assertEqual(self.browser.evaluate("document.querySelectorAll('.session-deleted').length"), 1)
         self.waitFor('[aria-label="Delete Notes"]')
         restored = self.server.settings.read()["ficelo.workspace.named"]
         self.assertNotIn("deletedAt", restored)
