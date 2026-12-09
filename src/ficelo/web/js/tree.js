@@ -102,12 +102,24 @@ export class Tree {
   select(path, isDir = false) {
     this.selected = path;
     this.selectedIsDir = isDir;
-    this.mount.querySelectorAll(".row[aria-selected]").forEach((row) =>
-      row.removeAttribute("aria-selected")
-    );
-    const row = this.mount.querySelector('[data-path="' + CSS.escape(path) + '"]');
+    const row = this.highlight();
+    // With no row to move to, the tree keeps the one the Tab key can reach.
+    if (row) this.mount.querySelectorAll(".row").forEach((node) => { node.tabIndex = node === row ? 0 : -1; });
+  }
+
+  /* A selected folder stays: it is where a new file goes. */
+  clearFile() {
+    if (this.selectedIsDir) return;
+    this.selected = null;
+    this.highlight();
+  }
+
+  /* Mark the selected row, and only that one, among the rows on screen. */
+  highlight() {
+    this.mount.querySelectorAll(".row[aria-selected]").forEach((row) => row.removeAttribute("aria-selected"));
+    const row = this.selected && this.mount.querySelector('[data-path="' + CSS.escape(this.selected) + '"]');
     if (row) row.setAttribute("aria-selected", "true");
-    this.mount.querySelectorAll(".row").forEach((node) => { node.tabIndex = node === row ? 0 : -1; });
+    return row;
   }
 
   row(entry) {
@@ -304,6 +316,8 @@ export class Tree {
     }
     const focused = this.mount.contains(document.activeElement) ? document.activeElement.closest(".row")?.dataset.path : null;
     this.mount.replaceChildren(...fresh.childNodes);
+    // The selection can change while rows are being built.
+    this.highlight();
     this.mount.scrollTop = scrollTop;
     if (focused) this.mount.querySelector('[data-path="' + CSS.escape(focused) + '"]')?.focus({ preventScroll: true });
     if (!this.mount.querySelector('.row[tabindex="0"]')) {

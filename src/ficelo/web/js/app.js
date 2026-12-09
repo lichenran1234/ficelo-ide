@@ -78,6 +78,7 @@ const app = {
   diffEditor: null,
   openRequest: 0,
   workspaceGeneration: 0,
+  treeFollows: null, // id of the tab the tree last followed
   mode: "files",
 };
 
@@ -1342,6 +1343,8 @@ function drawContent() {
   if (dom.viewerHost !== tab?.viewerHost) showViewer(false);
   if (!tab?.kind || tab.kind === "terminal") app.followedReviewTab = null;
   drawCurrentCrumbs();
+  // Only on a change of tab: a redraw must not undo a folder picked since.
+  if ((tab?.id || null) !== app.treeFollows) followInTree();
   dom.diffLayout.hidden = !(tab && tab.kind);
 
   if (!tab) {
@@ -1767,7 +1770,7 @@ async function openFile(path, { focus = true } = {}) {
   const activate = focus && request === app.openRequest;
   if (activate) {
     tabs.active = tab.id;
-    revealTab(tab);
+    followInTree();
     if (!app.restoring) rememberPath(path);
   }
   saveSession();
@@ -2246,6 +2249,12 @@ function wireChrome() {
   /* Capture unselected diff surfaces before Monaco opens its own menu.
      Selected text and ordinary source editors keep native editing actions. */
   document.querySelector(".stage").addEventListener("contextmenu", documentMenu, true);
+  document.querySelector(".stage").addEventListener("pointerdown", returnToReading, true);
+  // A click inside a framed preview reaches this page only as lost focus.
+  window.addEventListener("blur", () => setTimeout(() => {
+    const focused = document.activeElement;
+    if (focused?.matches("iframe, embed") && focused.closest(".stage")) returnToReading();
+  }));
 
   const panel = document.getElementById("settings");
   let homeEdit = 0;
@@ -2431,11 +2440,27 @@ function selectTab(id) {
   rememberScroll();
   tabs.active = id;
   const chosen = tabs.find(id);
-  if (chosen && !chosen.kind) revealTab(chosen);
+  followInTree();
   saveSession();
   tabs.draw();
   if (!alreadyActive || chosen?.kind === "terminal") drawContent();
   watcher?.check();
+}
+
+/* The tree highlights the file on screen. A terminal or a whole commit is not
+   a file, so neither leaves another file highlighted. */
+function followInTree() {
+  const tab = tabs.current;
+  app.treeFollows = tab?.id || null;
+  if (tab && tab.kind !== "terminal" && !tab.wholeCommit) revealTab(tab);
+  else tree.clearFile();
+}
+
+/* Browsing the tree moves the highlight away; going back to reading returns it.
+   Nothing moves while it is already there, so the tree keeps its scroll. */
+function returnToReading() {
+  const lit = tree.mount.querySelector('.row[aria-selected="true"]')?.dataset.path;
+  if (lit !== tabs.current?.path) followInTree();
 }
 
 function revealTab(tab) {

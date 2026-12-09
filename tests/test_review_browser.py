@@ -112,6 +112,18 @@ class RepositoryReviewBrowserTest(BrowserCase):
         self.assertEqual(self.browser.evaluate("[new URL(location).searchParams.get('review'),new URL(location).searchParams.get('base')]"), [str(other), "HEAD"])
         self.assertNoPageErrors()
 
+    def test_tree_highlights_the_file_whose_diff_is_on_screen(self):
+        self.loaded("/#diff/z.py")
+        self.waitFor("#diffHost .view-line", count=4)
+        self.browser.evaluate("location.hash = '#diff/nested/deep/a.py'")
+        self.browser.wait_for("document.querySelector('#tabs [aria-selected]')?.dataset.path.endsWith('/a.py')")
+        lit = "[...document.querySelectorAll('#tree .row[aria-selected=true]')].map(row => row.dataset.path).join()"
+        self.browser.click('[data-mode="files"]')
+        self.browser.wait_for(lit + " === '/nested/deep/a.py'")
+        self.browser.click('#tabs .tab[data-path$="/z.py"] ')
+        self.browser.wait_for(lit + " === '/z.py'")
+        self.assertNoPageErrors()
+
     def context_labels(self):
         return self.browser.evaluate("[...document.querySelector('.menu').children].map(item => item.classList.contains('menu-divider') ? '|' : item.textContent)")
 

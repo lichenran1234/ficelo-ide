@@ -1634,6 +1634,98 @@ class TabSlideTest(BrowserCase):
         self.assertEqual(self.transform_of("/two.txt"), "none")
 
 
+class TreeHighlightTest(BrowserCase):
+    """The tree highlights the file on screen, however it got there."""
+
+    def prepare(self):
+        for name in ("folder", "second", "third", "nested"):
+            (self.root / name).mkdir()
+        (self.root / "nested/notes.md").write_text("# Notes\n\nSome text.\n")
+        (self.root / "plain.txt").write_text("plain\n")
+        (self.root / "page.html").write_text("<h1>Page</h1><p>Some text.</p>")
+
+    def open(self, path):
+        self.browser.evaluate("location.hash = " + json.dumps("#" + path))
+        self.wait_lit(path)
+        self.browser.wait_for("document.querySelector('#tabs .tab[aria-selected]')?.dataset.path === " + json.dumps(path))
+
+    def wait_lit(self, *paths):
+        self.browser.wait_for(
+            "JSON.stringify([...document.querySelectorAll('#tree .row[aria-selected=true]')]"
+            ".map(row => row.dataset.path)) === JSON.stringify(%s)" % json.dumps(list(paths)),
+            what="the tree to highlight %s" % (paths,))
+
+    def press(self, selector):
+        """A real pointer click, which `element.click()` is not."""
+        self.waitFor(selector)
+        point = self.browser.evaluate("""(() => {
+          const box = document.querySelector(%s).getBoundingClientRect();
+          return {x: box.left + box.width / 2, y: box.top + box.height / 2};
+        })()""" % json.dumps(selector))
+        for kind in ("mousePressed", "mouseReleased"):
+            self.browser._call("Input.dispatchMouseEvent", dict(point, type=kind, button="left", clickCount=1))
+
+    def choose_folder(self, path="/folder"):
+        self.press('#tree .row[data-path="%s"]' % path)
+        self.wait_lit(path)
+
+    def test_closing_a_tab_highlights_the_file_that_takes_its_place(self):
+        self.loaded()
+        self.open("/nested/notes.md")
+        self.open("/plain.txt")
+        # Fold the next file's folder away, so closing has to open it again.
+        self.press('#tree .row[data-path="/nested"]')
+        self.wait_lit("/nested")
+        # Not `press`: the strip slides after a close, so the button moves.
+        self.browser.click('#tabs .tab[data-path="/plain.txt"] .close')
+        self.wait_lit("/nested/notes.md")
+        self.browser.click('#tabs .tab[data-path="/nested/notes.md"] .close')
+        self.wait_lit()
+        self.assertNoPageErrors()
+
+    def test_clicking_the_open_file_takes_the_highlight_back(self):
+        self.loaded()
+        # A different folder each time: the same one twice in quick succession
+        # is a double-click, which re-roots the tree.
+        for path, body, folder in (("/plain.txt", "#editorHost .view-lines", "/folder"),
+                                   ("/nested/notes.md", "#markdownContent p", "/second"),
+                                   ("/page.html", "#viewerHost iframe.html-preview", "/third")):
+            with self.subTest(path=path):
+                self.open(path)
+                self.waitFor(body)
+                self.choose_folder(folder)
+                self.press(body)
+                self.wait_lit(path)
+        self.assertNoPageErrors()
+
+    def test_highlight_moved_while_the_tree_is_redrawing_is_not_left_behind(self):
+        self.loaded()
+        self.open("/plain.txt")
+        self.waitFor("#editorHost .view-line")
+        # Expanding a folder lists it first, so the click on the file lands
+        # while the tree is still half built.
+        self.browser.evaluate("""new Promise(resolve => {
+          document.querySelector('#tree .row[data-path="/folder"]').click();
+          setTimeout(() => {
+            document.querySelector('#editorHost').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+            resolve();
+          }, 0);
+        })""")
+        self.browser.wait_for("document.querySelector('#tree .row[data-path=\\'/folder\\']')?.getAttribute('aria-expanded') === 'true'")
+        self.wait_lit("/plain.txt")
+        self.assertNoPageErrors()
+
+    def test_redrawing_the_same_file_keeps_a_chosen_folder(self):
+        self.loaded()
+        self.open("/page.html")
+        self.waitFor("#viewerHost iframe.html-preview")
+        self.choose_folder()
+        self.browser.click('#viewToggle [data-view="edit"]')
+        self.waitFor("#editorHost .view-line")
+        self.wait_lit("/folder")
+        self.assertNoPageErrors()
+
+
 class TabClosePointerTest(BrowserCase):
     writable = True
     names = ("prefix_with_a_long_filename.txt", "a.py", "a_much_longer_filename_for_the_next_tab.py",

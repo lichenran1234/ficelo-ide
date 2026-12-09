@@ -45,6 +45,18 @@ class TerminalBrowserTest(BrowserCase):
         self.assertEqual(self.server.terminals.sessions, {})
         self.assertNoPageErrors()
 
+    def test_terminal_tab_leaves_no_file_highlighted_in_the_tree(self):
+        (self.root / "plain.txt").write_text("plain\n")
+        self.loaded("/#/plain.txt")
+        lit = "[...document.querySelectorAll('#tree .row[aria-selected=true]')].map(row => row.dataset.path).join()"
+        self.browser.wait_for(lit + " === '/plain.txt'")
+        self.browser.click("#terminalButton")
+        self.browser.wait_for("document.querySelector('.terminal-view')?.dataset.ready === 'true'")
+        self.browser.wait_for(lit + " === ''")
+        self.browser.click("#terminalButton")
+        self.browser.wait_for(lit + " === '/plain.txt'")
+        self.assertNoPageErrors()
+
     def test_toggle_reuses_shell_and_shell_control_keys_stay_in_terminal(self):
         self.loaded("/")
         self.browser.click("#terminalButton")
