@@ -146,6 +146,23 @@ class RepositoryReviewBrowserTest(BrowserCase):
         })()""")
         self.assertEqual(due, [False, False, True, True])
 
+    def test_download_is_offered_for_a_working_diff_but_not_for_a_file_as_it_was_in_a_commit(self):
+        repo = quote(str(self.root), safe="/")
+        self.loaded("/#diff/z.py")
+        self.waitFor("#diffHost .view-line", count=4)
+        self.context("document.querySelector('#tabs .tab.is-diff')")
+        self.assertEqual(self.context_labels()[-2:], ["|", "Download"])
+        self.dismiss_context()
+        for route, wait in (("/#commit/" + self.sha + "/z.py", "#diffHost .view-line"),
+                            ("/?review=" + repo + "&base=main&sha=" + self.sha, ".commit-file")):
+            with self.subTest(route=route):
+                self.loaded(route)
+                self.waitFor(wait, count=3)
+                self.context("document.querySelector('#tabs .tab.is-commit')")
+                self.assertNotIn("Download", self.context_labels())
+                self.dismiss_context()
+        self.assertNoPageErrors()
+
     def context_labels(self):
         return self.browser.evaluate("[...document.querySelector('.menu').children].map(item => item.classList.contains('menu-divider') ? '|' : item.textContent)")
 
@@ -181,7 +198,9 @@ class RepositoryReviewBrowserTest(BrowserCase):
             if historical:
                 self.loaded("/#commit/" + self.sha + "/nested/deep/a.py")
                 self.browser.wait_for("monaco.editor.getDiffEditors()[0].getModifiedEditor().getOption(monaco.editor.EditorOption.readOnly)")
-            expected = [*copies, "|", "Close Tab", "Close to the Right", "Close All " + ("2" if historical else "1"), "|", "Open Whole File in Files"]
+            expected = [*copies, "|", "Close Tab", "Close to the Right", "Close All " + ("2" if historical else "1"), "|", "Open Whole File in Files",
+                        # The working file, which is not what an old commit shows.
+                        *([] if historical else ["|", "Download"])]
             for side in ("getOriginalEditor", "getModifiedEditor"):
                 self.browser.evaluate("window.clickedEditor = monaco.editor.getDiffEditors()[0]." + side + "(); clickedEditor.setPosition({lineNumber:1,column:1})")
                 self.context("clickedEditor.getDomNode().querySelector('.view-line')")

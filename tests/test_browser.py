@@ -2131,7 +2131,7 @@ class NavigationTest(BrowserCase):
         labels = self.browser.evaluate(
             "Array.from(document.querySelectorAll('.menu-item')).map(i => i.textContent).join('|')"
         )
-        self.assertEqual(labels, "Copy Full Path|Copy File Name|Info")
+        self.assertEqual(labels, "Copy Full Path|Copy File Name|Info|Download")
 
     def test_info_reports_the_file_facts(self):
         self.loaded("/")

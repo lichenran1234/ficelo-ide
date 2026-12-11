@@ -37,7 +37,7 @@ import { pixelAnchors, interpolatePixels, topWithin, makeGuard, anchorsFrom, top
 import { changedRanges, mapChanges, changeDirections, changeTargets, revealOffset, domSnapshot, domChangeRegions } from "./changes.js";
 import { showMenu, showInfo, closeMenu, wireDismissal } from "./menu.js";
 import * as sessions from "./sessions.js";
-import { viewerFor, renderViewer, disposeViewer, downloadLink } from "./viewers.js";
+import { viewerFor, renderViewer, disposeViewer, downloadLink, rawUrl } from "./viewers.js";
 import { artifactFor, renderHtml, renderJson, renderLines, htmlSnapshot } from "./artifacts.js";
 import { renderDiagrams, setMermaidTheme } from "./mermaid.js";
 import {
@@ -2621,6 +2621,28 @@ function tabCloseItems(tab) {
     { label: "Close All " + all.length, danger: true, run: () => closeTabs(all) }];
 }
 
+/* What the server has is the file on disk, so unsaved edits are not in it. */
+async function downloadFile(path, { dirty = false } = {}) {
+  try {
+    if ((await api.info(path)).is_dir) throw new Error("A folder cannot be downloaded.");
+  } catch (error) { flash(error.message, true); return; }
+  const link = el("a", { href: rawUrl(path), download: basename(path) });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  if (dirty) flash("Downloaded the saved " + basename(path) + ". Unsaved edits are not included.");
+}
+
+function downloadItems(path, { dirty = false } = {}) {
+  return ["-", { label: "Download", run: () => downloadFile(path, { dirty }) }];
+}
+
+/* A file, or the working copy a diff compares against. Not a terminal, and not
+   a file as it was in an older commit: the download would be a different one. */
+function tabDownloadItems(tab) {
+  return !tab.kind || tab.kind === "diff" ? downloadItems(tab.path, { dirty: tab.dirty }) : [];
+}
+
 function documentMenu(event) {
   const tab = tabs.current;
   if (event.target.closest?.("#fileActions")) return;
@@ -2630,6 +2652,7 @@ function documentMenu(event) {
   const items = [...tabCopyItems(tab), ...tabCloseItems(tab)];
   if (!tab.kind) items.push(...entryMenuItems(event, { path: tab.path, is_dir: false }));
   else if (!tab.wholeCommit) items.push(...wholeFileItems(tab.path));
+  items.push(...tabDownloadItems(tab));
   showMenu(event.clientX, event.clientY, items);
 }
 
@@ -2664,7 +2687,8 @@ function entryMenuItems(event, entry) {
 }
 
 function fileMenuItems(event, entry) {
-  return [...pathCopyItems(entry.path, { isDir: entry.is_dir }), ...entryMenuItems(event, entry)];
+  return [...pathCopyItems(entry.path, { isDir: entry.is_dir }), ...entryMenuItems(event, entry),
+    ...(entry.is_dir ? [] : downloadItems(entry.path))];
 }
 
 function treeMenu(event, entry) {
@@ -2805,6 +2829,7 @@ function tabMenu(event, tab) {
     ...tabCloseItems(tab));
   if (!tab.kind) items.push(...entryMenuItems(event, { path: tab.path, is_dir: false }));
   else if (tab.kind !== "terminal" && !tab.wholeCommit) items.push(...wholeFileItems(tab.path));
+  items.push(...tabDownloadItems(tab));
   showMenu(event.clientX, event.clientY, items);
 }
 

@@ -1,6 +1,10 @@
 """Context actions keep their clicked paths and document identities."""
 
 import json
+import shutil
+import tempfile
+import time
+from pathlib import Path
 from urllib.parse import quote
 from urllib.request import urlopen
 
@@ -107,11 +111,15 @@ class ContextMenuBrowserTest(BrowserCase):
     def mutations(self):
         return ["|", "New File", "New Folder", "|", "Rename", "Delete"] if self.writable else []
 
+    def download(self):
+        """Last in every file menu, and absent from folder menus."""
+        return ["|", "Download"]
+
     def test_explorer_and_breadcrumb_menus_use_the_clicked_folder(self):
         self.loaded("/#/docs/note.md")
         selected = self.browser.evaluate("document.querySelector('#tree [aria-selected=true]').dataset.path")
         self.menu_path("/first.txt")
-        self.assert_menu(["Copy Full Path", "Copy File Name", "|", "Info", *self.mutations()])
+        self.assert_menu(["Copy Full Path", "Copy File Name", "|", "Info", *self.mutations(), *self.download()])
         self.assertEqual(self.browser.evaluate("document.querySelector('#tree [aria-selected=true]').dataset.path"), selected)
         self.action("Copy Full Path")
         self.assertEqual(self.browser.evaluate("window.copied"), str(self.root / "first.txt"))
@@ -147,7 +155,7 @@ class ContextMenuBrowserTest(BrowserCase):
         self.menu("#viewerHost")
         copies = ["Copy Full Path", "Copy File Name"]
         close = ["|", "Close Tab", "Close to the Right", "Close All 1"]
-        entry = ["|", "Info", "|", "Open Raw in New Tab", *self.mutations()]
+        entry = ["|", "Info", "|", "Open Raw in New Tab", *self.mutations(), *self.download()]
         self.assert_menu([*copies, *close, *entry], disabled=["Close to the Right"])
         self.assertTrue(self.browser.evaluate("[...document.querySelectorAll('.menu-item')].find(item => item.textContent === 'Close All 1').classList.contains('is-danger')"))
         self.action("Open Raw in New Tab")
@@ -179,10 +187,10 @@ class ContextMenuBrowserTest(BrowserCase):
         self.menu("#preview h1")
         self.assertFalse(self.browser.evaluate("!!document.querySelector('.menu')"))
         self.menu_path("/first.txt")
-        self.assert_menu(["Copy Full Path", "Copy File Name", "|", "Info", *self.mutations()])
+        self.assert_menu(["Copy Full Path", "Copy File Name", "|", "Info", *self.mutations(), *self.download()])
         self.browser.evaluate("window.getSelection().removeAllRanges(); document.body.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}))")
         self.browser.evaluate("document.querySelector('#preview').dispatchEvent(new MouseEvent('contextmenu', {bubbles:true,cancelable:true,shiftKey:true,ctrlKey:true,clientX:100,clientY:140}))")
-        self.assert_menu(["Copy Full Path", "Copy File Name", "|", "Close Tab", "Close to the Right", "Close All 1", "|", "Info", *self.mutations()], disabled=["Close to the Right"])
+        self.assert_menu(["Copy Full Path", "Copy File Name", "|", "Close Tab", "Close to the Right", "Close All 1", "|", "Info", *self.mutations(), *self.download()], disabled=["Close to the Right"])
         self.browser.evaluate("document.body.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}))")
         self.browser.click('#viewToggle [data-view="edit"]')
         self.browser.wait_for("!!document.querySelector('#editorHost .view-line')")
@@ -193,3 +201,90 @@ class ContextMenuBrowserTest(BrowserCase):
 
 class ReadOnlyContextMenuBrowserTest(ContextMenuBrowserTest):
     writable = False
+
+
+class ReadOnlyDownloadMenuBrowserTest(BrowserCase):
+    """Download is last in the tree, tab and content menus, and a read-only server allows it."""
+
+    def prepare(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs/note.md").write_text("# A document\n\nSelectable text.\n")
+        (self.root / "docs/a space's µ.HTML").write_text("<h1>A page</h1>")
+        (self.root / "first.txt").write_text("first file\n")
+        (self.root / "data.bin").write_bytes(bytes(range(256)) * 4)
+
+    def setUp(self):
+        super().setUp()
+        self.downloads = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.downloads, True)
+        self.browser._call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(self.downloads)})
+
+    def menu(self, selector, path=None):
+        pick = "document.querySelector(%s)" % json.dumps(selector) if path is None else \
+            "[...document.querySelectorAll(%s)].find(node => node.dataset.path === %s)" % (json.dumps(selector), json.dumps(path))
+        self.browser.evaluate(pick + ".dispatchEvent(new MouseEvent('contextmenu', {bubbles:true,cancelable:true,button:2,clientX:100,clientY:140}))")
+
+    def download(self):
+        self.browser.evaluate("[...document.querySelectorAll('.menu-item')].at(-1).click()")
+
+    def last_item(self):
+        return self.browser.evaluate("[...document.querySelectorAll('.menu-item')].at(-1).textContent")
+
+    def downloaded(self, name, timeout=15):
+        """The saved bytes. Chrome writes `name.crdownload` and renames it when done."""
+        target = self.downloads / name
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if target.exists():
+                return target.read_bytes()
+            time.sleep(0.05)
+        self.fail("%s was not downloaded; found %s" % (name, sorted(path.name for path in self.downloads.iterdir())))
+
+    def test_every_file_menu_ends_with_a_download_that_saves_the_file(self):
+        page = "/docs/a space's µ.HTML"
+        self.loaded("/#" + quote(page))
+        self.browser.wait_for("!!document.querySelector('iframe.html-preview')")
+        # From the content, where the name has a space, an apostrophe and a non-ASCII letter.
+        self.menu("#viewerHost")
+        self.assertEqual(self.last_item(), "Download")
+        self.download()
+        self.assertEqual(self.downloaded("a space's µ.HTML"), (self.root / page.lstrip("/")).read_bytes())
+        # From the tab.
+        self.browser.evaluate("location.hash = '#/docs/note.md'")
+        self.browser.wait_for("document.querySelector('#tabs [aria-selected=true]')?.dataset.path === '/docs/note.md'")
+        self.menu("#tabs .tab", "/docs/note.md")
+        self.assertEqual(self.last_item(), "Download")
+        self.download()
+        self.assertEqual(self.downloaded("note.md"), (self.root / "docs/note.md").read_bytes())
+        # From the tree, for a file that is not text.
+        self.menu("#tree .row", "/data.bin")
+        self.assertEqual(self.last_item(), "Download")
+        self.download()
+        self.assertEqual(self.downloaded("data.bin"), bytes(range(256)) * 4)
+        # A folder has nothing to download.
+        self.menu("#tree .row", "/docs")
+        self.assertNotIn("Download", self.browser.evaluate("[...document.querySelectorAll('.menu-item')].map(item => item.textContent)"))
+        self.assertNoPageErrors()
+
+    def test_a_file_that_has_gone_reports_it_instead_of_failing_in_the_browser(self):
+        self.loaded("/")
+        self.menu("#tree .row", "/first.txt")
+        (self.root / "first.txt").unlink()
+        self.download()
+        self.browser.wait_for("document.getElementById('flash').classList.contains('is-error') && document.getElementById('flash').textContent.length > 0")
+        self.assertEqual(list(self.downloads.iterdir()), [])
+
+
+class DownloadMenuBrowserTest(ReadOnlyDownloadMenuBrowserTest):
+    writable = True
+
+    def test_unsaved_edits_are_not_in_the_download_and_the_menu_says_so(self):
+        self.loaded("/#/first.txt")
+        self.browser.wait_for("!!document.querySelector('#editorHost .view-line')")
+        self.browser.evaluate("monaco.editor.getEditors()[0].getModel().setValue('changed')")
+        self.browser.wait_for("!!document.querySelector('#tabs .tab.is-dirty')")
+        self.menu("#tabs .tab", "/first.txt")
+        self.download()
+        self.browser.wait_for("document.getElementById('flash').textContent.includes('Unsaved edits are not included')")
+        self.assertEqual(self.downloaded("first.txt"), b"first file\n")
+        self.assertNoPageErrors()

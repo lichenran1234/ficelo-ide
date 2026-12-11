@@ -24,7 +24,7 @@ export function viewerFor(path) {
   return null;
 }
 
-function rawUrl(path) {
+export function rawUrl(path) {
   return "/api/raw?path=" + encodeURIComponent(path);
 }
 
