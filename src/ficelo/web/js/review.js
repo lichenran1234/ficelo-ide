@@ -12,6 +12,16 @@ import { CODE_FONT, editorTheme, languageFor } from "./monaco.js";
 
 const LAYOUT_KEY = "ficelo.difflayout";
 
+/* While the panel is on screen its status is re-read every few seconds. Out of
+   sight it only feeds the marks in the file tree, so it asks far less often:
+   git can be slow in a large repository. */
+const WATCH_MS = 4000;
+const HIDDEN_REFRESH_MS = 3 * 60 * 1000;
+
+export function refreshDue({ showing, checkedAt, now }) {
+  return showing || now - checkedAt >= HIDDEN_REFRESH_MS;
+}
+
 const STATUS_LABEL = {
   M: "modified",
   A: "added",
@@ -111,6 +121,7 @@ export class Review {
     this.collapsed = new Set();
     this.foldedCommits = new Set();
     this.generation = 0;
+    this.checkedAt = 0;
     this.searchGeneration = 0;
     this.commits = [];
     this.active = null;
@@ -146,8 +157,10 @@ export class Review {
       if (event.key === "Enter") this.searchRepos();
     });
     this.watch = setInterval(() => {
-      if (!document.hidden && this.mount.isConnected && this.mount.getClientRects().length && this.status?.repo) this.refresh();
-    }, 4000);
+      if (document.hidden || !this.mount.isConnected || !this.status?.repo) return;
+      const showing = this.mount.getClientRects().length > 0;
+      if (refreshDue({ showing, checkedAt: this.checkedAt, now: Date.now() })) this.refresh();
+    }, WATCH_MS);
   }
 
   setScope(scope) { this.scope = scope || "/"; }
@@ -217,6 +230,7 @@ export class Review {
   async load({ quiet = false } = {}) {
     const generation = ++this.generation;
     this.loading = true;
+    this.checkedAt = Date.now();
     if (!quiet) { this.error = null; this.status = null; this.draw(); }
     try {
       const status = await api.gitStatus(this.base, this.repo || this.scope);

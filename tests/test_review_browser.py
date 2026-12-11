@@ -124,6 +124,28 @@ class RepositoryReviewBrowserTest(BrowserCase):
         self.browser.wait_for(lit + " === '/z.py'")
         self.assertNoPageErrors()
 
+    def test_tree_marks_catch_up_with_git_changes_made_elsewhere_every_three_minutes(self):
+        self.loaded("/")
+        mark = "document.querySelector('#tree .row[data-path=\"/z.py\"] .tree-status')?.textContent"
+        self.browser.wait_for(mark + " === 'M'", what="the modified mark on z.py")
+        # What a terminal does: put the files back on the base branch.
+        self.git("checkout", "main")
+        self.browser.evaluate("window.actualNow = Date.now; Date.now = () => actualNow() + 181000")
+        self.browser.wait_for("!(" + mark + ")", timeout=20, what="the mark to go once git is checked again")
+        self.assertNoPageErrors()
+
+    def test_hidden_review_status_is_only_checked_after_three_minutes(self):
+        self.loaded("/")
+        due = self.browser.evaluate("""(async () => {
+          const {refreshDue} = await import('/js/review.js');
+          const now = 1000000, minute = 60000;
+          return [refreshDue({showing: false, checkedAt: now - 2 * minute, now}),
+                  refreshDue({showing: false, checkedAt: now - 3 * minute + 1, now}),
+                  refreshDue({showing: false, checkedAt: now - 3 * minute, now}),
+                  refreshDue({showing: true, checkedAt: now, now})];
+        })()""")
+        self.assertEqual(due, [False, False, True, True])
+
     def context_labels(self):
         return self.browser.evaluate("[...document.querySelector('.menu').children].map(item => item.classList.contains('menu-divider') ? '|' : item.textContent)")
 
